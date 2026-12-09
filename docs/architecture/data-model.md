@@ -107,6 +107,16 @@ erDiagram
 | response | `jsonb` | `{"refund_id": "R-0003", …}` | replayed on a retry |
 | created_on | `date` | `2026-12-01` | |
 
+### `RequestContext` (`src/refund_agent/context.py`, frozen dataclass)
+| Field | Type | Example | Notes |
+|---|---|---|---|
+| email | `str` | `"maya@example.com"` | whose orders this request can see |
+| request_id | `str` | `"req_8f3a21c0"` | one per customer message |
+| variant | `Literal["guarded", "agentic"]` | `"guarded"` | which agent version is running |
+
+### Policy constants (`src/refund_agent/policy.py`)
+`STANDARD_WINDOW_DAYS = 30`, `ELECTRONICS_WINDOW_DAYS = 365`, `DAMAGE_REPORT_DAYS = 7`, `APPROVAL_LIMIT = Decimal("500.00")`, `Reason = Literal["changed_mind", "damaged_on_arrival"]`
+
 ## Function contracts
 
 ### `connect(url: str, lock_timeout_ms: int = 5000) -> psycopg.Connection` (`src/refund_agent/db.py`)
@@ -139,3 +149,27 @@ erDiagram
 - out: `None`; `refund_template` is rebuilt from `schema.sql` and `seed.sql`, and `refund_dev` is left alone
 - in: `(…, rebuild_dev=True)` → `refund_dev` is also recreated as a copy of the template
 - edge: a SQL error in seed.sql → `refund_template` is dropped and the error is re-raised
+
+### `check_eligibility(category: str, final_sale: bool, reason: Reason, days_since_delivery: int) -> str | None` (`src/refund_agent/policy.py`)
+- in: `("electronics", False, "changed_mind", 45)` → out: `None` (eligible)
+- in: `("home", False, "changed_mind", 31)` → out: `"outside_window"`
+- edge: `("home", True, "damaged_on_arrival", 4)` → `None` (damage reported within 7 days beats final sale)
+- edge: `("home", True, "damaged_on_arrival", 9)` → `"final_sale"`
+- Rules in order: damage within 7 days → final sale → window (30 days, or 365 for electronics; the last day counts).
+
+### `load_policy() -> str` (`src/refund_agent/policy.py`)
+- out: the text of `data/policy.md`, starting `"# Lumen Goods: Returns and Refunds Policy"`
+
+### `get_order(conn: psycopg.Connection, ctx: RequestContext, order_id: str) -> dict` (`src/refund_agent/orders.py`)
+- in: `ctx.email="maya@example.com"`, `order_id="1042"`
+- out: `{"status": "ok", "order": {"order_id": "1042", "delivered_on": "2026-10-17", "today": "2026-12-01", "days_since_delivery": 45, "items": [{"sku": "HP-200", "name": "Wireless headphones", "category": "electronics", "unit_price": "89.00", "quantity": 1, "remaining": 1, "final_sale": false}, …]}}`
+- edge: `ctx.email="eve@example.com"`, `"1042"` → `{"status": "not_found", "order_id": "1042"}`; `"9999"` → the same shape
+- edge: priya, `"1051"` → MUG-01 has `"quantity": 3, "remaining": 1` (refunded and pending units both count)
+- edge: `ctx.email="Maya@Example.com"`, `"1042"` → `"status": "ok"` (the email match ignores case)
+- Dates are ISO strings and money is a 2-decimal string, because the result becomes JSON.
+- Reads run in `conn.transaction()`, so the connection is idle again when it returns (also for `not_found`).
+
+### `list_orders(conn: psycopg.Connection, ctx: RequestContext) -> dict` (`src/refund_agent/orders.py`)
+- in: `ctx.email="nora@example.com"` → out: `{"status": "ok", "orders": [{"order_id": "1062", "delivered_on": "2026-11-25", "items": ["Lounge chair"]}, {"order_id": "1063", "delivered_on": "2026-11-18", "items": ["Oak side table"]}]}`
+- edge: `"nobody@example.com"` → `{"status": "ok", "orders": []}`
+- The email match ignores case, and the connection is idle again when it returns.

@@ -2,6 +2,10 @@
 
 Newest first. Only structural changes: parts added, removed or reconnected, and data shapes changed.
 
+## 2026-12-10 · Ticket 03: `issue_refund` (quantities, money, approval, variants)
+- **Added:** `src/refund_agent/refunds.py` (`issue_refund`), which reads `orders.LINE_QUERY` and `db.today()`, calls `policy.check_eligibility()` in the guarded variant, locks the order with `FOR UPDATE` and writes `refunds` + `refund_items`
+- **Changed:** overview.md (new part, 3 edges, 6 refund rules), data-flow.md (issuing a refund), data-model.md (`issue_refund` contract, including malformed arguments and the checks-on-by-default variant rule)
+
 ## 2026-12-08 · Ticket 02: policy, eligibility rules, order lookup
 - **Added:** `data/policy.md`; `src/refund_agent/policy.py` (constants, `check_eligibility`, `load_policy`); `src/refund_agent/context.py` (`RequestContext`); `src/refund_agent/orders.py` (`get_order`, `list_orders`), which calls `db.today()`
 - **Changed:** overview.md (new parts and rules: case-insensitive email match, lookups leave the connection idle), data-model.md (`RequestContext`, policy constants, 4 function contracts)

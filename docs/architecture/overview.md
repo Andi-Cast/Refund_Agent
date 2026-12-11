@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, and order lookups only show a customer their own orders.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction.
 
 ```mermaid
 flowchart LR
@@ -15,6 +15,7 @@ flowchart LR
     policy["policy.py"]
     context["context.py"]
     orders["orders.py"]
+    refunds["refunds.py"]
   end
   subgraph tests["Tests (tests/)"]
     conftest["conftest.py fixtures"]
@@ -37,6 +38,9 @@ flowchart LR
   orders -->|"today()"| db
   orders -->|"RequestContext.email"| context
   orders -->|"SELECT orders, lines, refunded units"| sandbox
+  refunds -->|"LINE_QUERY, today()"| orders
+  refunds -->|"check_eligibility()"| policy
+  refunds -->|"lock order, INSERT refunds + items"| sandbox
 ```
 
 | Part | Path | Job |
@@ -49,6 +53,7 @@ flowchart LR
 | Policy rules | `src/refund_agent/policy.py` | The policy's numbers as constants, `check_eligibility` (a pure function) and `load_policy` |
 | Request context | `src/refund_agent/context.py` | `RequestContext`: who is asking (email), the request id, and the variant; frozen |
 | Order lookups | `src/refund_agent/orders.py` | `get_order` and `list_orders`: only the sender's own orders, with units still refundable |
+| Refunds | `src/refund_agent/refunds.py` | `issue_refund`: validates, locks the order, checks every item, computes the amount and the $500 rule, writes `refunds` + `refund_items` |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -64,3 +69,9 @@ flowchart LR
 - Emails match case-insensitively (`lower(email) = lower(%s)`), so `Maya@Example.com` sees Maya's orders.
 - Order lookups run their reads in `conn.transaction()` and return with the connection idle, so a later `conn.transaction()` (for example a refund write) is a real transaction, not a savepoint.
 - Lookups have a fixed order: items by `sku`, orders newest delivery first.
+- `issue_refund` is all-or-nothing: if any item fails, it returns `rejected` listing every failing item and writes nothing.
+- `issue_refund` locks the order row (`SELECT … FOR UPDATE`) before reading remaining quantities, so two refunds for the same order can't both use the last unit.
+- The amount is computed in code from `order_lines.unit_price`, never taken from the caller.
+- A refund is `pending_approval` when the order's refunded total (refunded and pending, including this one) goes over $500, so splitting a refund doesn't get around the limit.
+- Eligibility (`check_eligibility`) runs unless the variant is exactly `agentic`, so an unexpected variant value keeps the checks on; the `agentic` variant leaves that judgement to the model.
+- Malformed tool arguments (not a list, a missing or extra key, a non-integer quantity) return `invalid_argument` instead of raising.

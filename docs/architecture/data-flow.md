@@ -45,3 +45,30 @@ sequenceDiagram
   F->>D: drop_sandbox(admin_url, "t_a1b2c3")
   D->>PG: DROP DATABASE IF EXISTS t_a1b2c3 WITH (FORCE)
 ```
+
+## Issuing a refund (`issue_refund`)
+
+```mermaid
+sequenceDiagram
+  participant C as caller
+  participant R as refunds.py
+  participant PG as Postgres
+  C->>R: issue_refund(conn, ctx, "1042", [{"sku": "HP-200", "quantity": 1}], "changed_mind")
+  R->>R: validate args (shape, empty, quantity < 1, reason, duplicate sku)
+  alt invalid
+    R-->>C: {"status": "error", "code": "invalid_argument", …}
+  end
+  R->>PG: BEGIN; SELECT order … FOR UPDATE (email must match)
+  alt no row
+    R-->>C: {"status": "not_found"} (nothing written)
+  end
+  R->>PG: today(), LINE_QUERY (remaining per sku)
+  R->>R: per item: unknown_sku → exceeds_remaining → eligibility (unless agentic)
+  alt any item fails
+    R-->>C: {"status": "rejected", "items": [every failing item]} (nothing written)
+  end
+  R->>PG: SUM(refunds.amount) for the order
+  R->>R: amount = Σ unit_price × quantity; > $500 total → pending_approval
+  R->>PG: INSERT refunds RETURNING refund_id; INSERT refund_items; COMMIT
+  R-->>C: {"status": "refunded", "refund_id": "R-0003", "amount": "89.00", …}
+```

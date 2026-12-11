@@ -173,3 +173,17 @@ erDiagram
 - in: `ctx.email="nora@example.com"` → out: `{"status": "ok", "orders": [{"order_id": "1062", "delivered_on": "2026-11-25", "items": ["Lounge chair"]}, {"order_id": "1063", "delivered_on": "2026-11-18", "items": ["Oak side table"]}]}`
 - edge: `"nobody@example.com"` → `{"status": "ok", "orders": []}`
 - The email match ignores case, and the connection is idle again when it returns.
+
+### `issue_refund(conn: psycopg.Connection, ctx: RequestContext, order_id: str, items: list[dict], reason: str) -> dict` (`src/refund_agent/refunds.py`)
+- in: maya/guarded, `("1042", [{"sku": "HP-200", "quantity": 1}], "changed_mind")`
+- out: `{"status": "refunded", "refund_id": "R-0003", "amount": "89.00", "order_refunded_total": "89.00", "items": [{"sku": "HP-200", "quantity": 1, "unit_price": "89.00"}]}`
+- edge (guarded): HP-200 + LMP-12 on `"1042"` → `{"status": "rejected", "items": [{"sku": "LMP-12", "reason": "outside_window"}]}`, nothing written
+- edge (agentic): the same call → `"refunded"`, `"amount": "124.00"`
+- edge: priya, MUG-01 × 2 on `"1050"` twice → the second is `{"status": "rejected", "items": [{"sku": "MUG-01", "reason": "exceeds_remaining", "remaining": 1}]}`
+- edge: nora, TBL-05 × 1 on `"1063"` (480.00 already refunded) → `"pending_approval"`, `"amount": "120.00"`, `"order_refunded_total": "600.00"`
+- edge: `[{"sku": "XYZ-99", "quantity": 1}]` → `rejected` with `"reason": "unknown_sku"`
+- edge: quantity 0 → `{"status": "error", "code": "invalid_argument", "detail": "quantity must be at least 1"}`; `[]` → `"items must not be empty"`; a reason outside `Reason` or a duplicate sku → `invalid_argument`
+- edge: `[{"sku": "HP-200"}]`, `"quantity": "2"`, `1.5` or `true`, an extra key, or `items` not a list → `invalid_argument` (each item must be exactly `{"sku": str, "quantity": int}`)
+- edge: `ctx.variant="Guarded"` (anything but `"agentic"`) → eligibility still checked, LMP-12 `rejected`
+- edge: eve, `"1042"` → `{"status": "not_found", "order_id": "1042"}`
+- Remaining quantities come from `orders.LINE_QUERY`, which counts refunded and pending units.

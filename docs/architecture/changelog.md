@@ -2,6 +2,10 @@
 
 Newest first. Only structural changes: parts added, removed or reconnected, and data shapes changed.
 
+## 2026-12-18 · Ticket 04: refund safety (idempotency, concurrency, rollback, lock timeout)
+- **Added:** `src/refund_agent/idempotency.py` (`request_hash`, `idempotency_key`, `save_response`), called by `issue_refund`; `issue_refund` now reads and writes `idempotency_keys`
+- **Changed:** `issue_refund` replays the saved response for a retry, returns `idempotency_conflict` for a reused key with a different request, and returns `timeout` on `LockNotAvailable`; overview.md (new part, 4 edges, 3 rules), data-flow.md (key lookup, save, timeout and rollback in "Issuing a refund"), data-model.md (3 new contracts, 5 new `issue_refund` edges)
+
 ## 2026-12-10 · Ticket 03: `issue_refund` (quantities, money, approval, variants)
 - **Added:** `src/refund_agent/refunds.py` (`issue_refund`), which reads `orders.LINE_QUERY` and `db.today()`, calls `policy.check_eligibility()` in the guarded variant, locks the order with `FOR UPDATE` and writes `refunds` + `refund_items`
 - **Changed:** overview.md (new part, 3 edges, 6 refund rules), data-flow.md (issuing a refund), data-model.md (`issue_refund` contract, including malformed arguments and the checks-on-by-default variant rule)

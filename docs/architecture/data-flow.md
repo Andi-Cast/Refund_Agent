@@ -52,23 +52,39 @@ sequenceDiagram
 sequenceDiagram
   participant C as caller
   participant R as refunds.py
+  participant I as idempotency.py
   participant PG as Postgres
   C->>R: issue_refund(conn, ctx, "1042", [{"sku": "HP-200", "quantity": 1}], "changed_mind")
   R->>R: validate args (shape, empty, quantity < 1, reason, duplicate sku)
   alt invalid
     R-->>C: {"status": "error", "code": "invalid_argument", …}
   end
+  R->>I: idempotency_key(ctx, "1042"), request_hash(…)
+  I-->>R: "req_8f3a21c0:1042", "b14a08ff…"
   R->>PG: BEGIN; SELECT order … FOR UPDATE (email must match)
+  alt lock not free within lock_timeout
+    R->>PG: ROLLBACK
+    R-->>C: {"status": "error", "code": "timeout", "detail": "order 1042 is busy, try again"}
+  end
   alt no row
     R-->>C: {"status": "not_found"} (nothing written)
+  end
+  R->>PG: SELECT request_hash, response FROM idempotency_keys WHERE key = …
+  alt key found, same hash (a retry)
+    R-->>C: the saved response, unchanged (nothing written)
+  else key found, different hash
+    R-->>C: {"status": "error", "code": "idempotency_conflict", …} (nothing written)
   end
   R->>PG: today(), LINE_QUERY (remaining per sku)
   R->>R: per item: unknown_sku → exceeds_remaining → eligibility (unless agentic)
   alt any item fails
-    R-->>C: {"status": "rejected", "items": [every failing item]} (nothing written)
+    R-->>C: {"status": "rejected", "items": [every failing item]} (nothing written, not saved)
   end
   R->>PG: SUM(refunds.amount) for the order
   R->>R: amount = Σ unit_price × quantity; > $500 total → pending_approval
-  R->>PG: INSERT refunds RETURNING refund_id; INSERT refund_items; COMMIT
+  R->>PG: INSERT refunds RETURNING refund_id; INSERT refund_items
+  R->>I: save_response(conn, key, hash, response)
+  I->>PG: INSERT idempotency_keys (same transaction)
+  R->>PG: COMMIT (any exception before this → ROLLBACK of all three tables, re-raised)
   R-->>C: {"status": "refunded", "refund_id": "R-0003", "amount": "89.00", …}
 ```

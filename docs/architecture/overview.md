@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`.
 
 ```mermaid
 flowchart LR
@@ -16,6 +16,7 @@ flowchart LR
     context["context.py"]
     orders["orders.py"]
     refunds["refunds.py"]
+    idem["idempotency.py"]
   end
   subgraph tests["Tests (tests/)"]
     conftest["conftest.py fixtures"]
@@ -41,6 +42,10 @@ flowchart LR
   refunds -->|"LINE_QUERY, today()"| orders
   refunds -->|"check_eligibility()"| policy
   refunds -->|"lock order, INSERT refunds + items"| sandbox
+  refunds -->|"key, hash, save_response()"| idem
+  idem -->|"INSERT idempotency_keys"| sandbox
+  idem -->|"today()"| db
+  refunds -->|"SELECT idempotency_keys"| sandbox
 ```
 
 | Part | Path | Job |
@@ -54,6 +59,7 @@ flowchart LR
 | Request context | `src/refund_agent/context.py` | `RequestContext`: who is asking (email), the request id, and the variant; frozen |
 | Order lookups | `src/refund_agent/orders.py` | `get_order` and `list_orders`: only the sender's own orders, with units still refundable |
 | Refunds | `src/refund_agent/refunds.py` | `issue_refund`: validates, locks the order, checks every item, computes the amount and the $500 rule, writes `refunds` + `refund_items` |
+| Idempotency | `src/refund_agent/idempotency.py` | `request_hash` (sha256 of the canonical request), `idempotency_key` (`<request_id>:<order_id>`), `save_response` (inserts into `idempotency_keys` inside the caller's transaction) |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -75,3 +81,6 @@ flowchart LR
 - A refund is `pending_approval` when the order's refunded total (refunded and pending, including this one) goes over $500, so splitting a refund doesn't get around the limit.
 - Eligibility (`check_eligibility`) runs unless the variant is exactly `agentic`, so an unexpected variant value keeps the checks on; the `agentic` variant leaves that judgement to the model.
 - Malformed tool arguments (not a list, a missing or extra key, a non-integer quantity) return `invalid_argument` instead of raising.
+- `issue_refund` looks up the idempotency key **after** taking the order lock: same key and same request hash → the saved response is returned and nothing is written; same key with a different hash → `idempotency_conflict`.
+- Only `refunded` and `pending_approval` responses are saved, in the same transaction as the refund rows, so a rejected call can be retried with fewer items, and a crash before commit leaves no refund and no key behind.
+- If the order's lock isn't free within the connection's `lock_timeout` (5 s by default), `issue_refund` rolls back and returns `{"status": "error", "code": "timeout", …}` instead of raising. Any other exception rolls back and is re-raised.

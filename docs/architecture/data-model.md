@@ -179,11 +179,30 @@ erDiagram
 - out: `{"status": "refunded", "refund_id": "R-0003", "amount": "89.00", "order_refunded_total": "89.00", "items": [{"sku": "HP-200", "quantity": 1, "unit_price": "89.00"}]}`
 - edge (guarded): HP-200 + LMP-12 on `"1042"` → `{"status": "rejected", "items": [{"sku": "LMP-12", "reason": "outside_window"}]}`, nothing written
 - edge (agentic): the same call → `"refunded"`, `"amount": "124.00"`
-- edge: priya, MUG-01 × 2 on `"1050"` twice → the second is `{"status": "rejected", "items": [{"sku": "MUG-01", "reason": "exceeds_remaining", "remaining": 1}]}`
+- edge: priya, MUG-01 × 2 on `"1050"`, then again under a **different** request id → the second is `{"status": "rejected", "items": [{"sku": "MUG-01", "reason": "exceeds_remaining", "remaining": 1}]}`
 - edge: nora, TBL-05 × 1 on `"1063"` (480.00 already refunded) → `"pending_approval"`, `"amount": "120.00"`, `"order_refunded_total": "600.00"`
 - edge: `[{"sku": "XYZ-99", "quantity": 1}]` → `rejected` with `"reason": "unknown_sku"`
 - edge: quantity 0 → `{"status": "error", "code": "invalid_argument", "detail": "quantity must be at least 1"}`; `[]` → `"items must not be empty"`; a reason outside `Reason` or a duplicate sku → `invalid_argument`
 - edge: `[{"sku": "HP-200"}]`, `"quantity": "2"`, `1.5` or `true`, an extra key, or `items` not a list → `invalid_argument` (each item must be exactly `{"sku": str, "quantity": int}`)
 - edge: `ctx.variant="Guarded"` (anything but `"agentic"`) → eligibility still checked, LMP-12 `rejected`
 - edge: eve, `"1042"` → `{"status": "not_found", "order_id": "1042"}`
+- edge: the same ctx (same `request_id`) and the same call twice → the second returns the first response unchanged (`"refund_id": "R-0003"`), and no new rows
+- edge: the same ctx on the same order with different items (or a different reason) → `{"status": "error", "code": "idempotency_conflict", "detail": "request req_2b7d94e1 was already used for order 1050 with a different request"}`, no new rows
+- edge: a `rejected` call, then a retry with fewer items under the same ctx → `"refunded"` (rejections are never saved)
+- edge: another connection holds `FOR UPDATE` on `"1042"` longer than this connection's `lock_timeout` → `{"status": "error", "code": "timeout", "detail": "order 1042 is busy, try again"}`, rolled back
+- edge: any other exception inside the transaction (for example from `save_response`) → rolled back (no rows in `refunds`, `refund_items` or `idempotency_keys`) and re-raised
 - Remaining quantities come from `orders.LINE_QUERY`, which counts refunded and pending units.
+- The idempotency key is looked up after the order lock, so two copies of the same retry can't both write.
+
+### `request_hash(order_id: str, items: list[dict], reason: str) -> str` (`src/refund_agent/idempotency.py`)
+- in: `("1042", [{"sku": "LMP-12", "quantity": 1}, {"sku": "HP-200", "quantity": 1}], "changed_mind")`
+- out: 64 lowercase hex chars, the sha256 of `{"items":[["HP-200",1],["LMP-12",1]],"order_id":"1042","reason":"changed_mind"}` (items sorted by sku, keys sorted, no spaces)
+- edge: the same items in the other order → the same hash; quantity 2 instead of 1 → a different hash
+
+### `idempotency_key(ctx: RequestContext, order_id: str) -> str` (`src/refund_agent/idempotency.py`)
+- in: `ctx.request_id="req_8f3a21c0"`, `"1042"` → out: `"req_8f3a21c0:1042"`
+
+### `save_response(conn: psycopg.Connection, key: str, request_hash: str, response: dict) -> None` (`src/refund_agent/idempotency.py`)
+- in: `(conn, "req_8f3a21c0:1042", "b14a08ff…", {"status": "refunded", "refund_id": "R-0003", …})`
+- out: `None`; one row in `idempotency_keys` with `response` stored as `jsonb` and `created_on = today(conn)`
+- It doesn't commit: it runs inside `issue_refund`'s transaction, so the key and the refund rows are saved or undone together.

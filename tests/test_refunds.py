@@ -11,6 +11,7 @@ from refund_agent.refunds import issue_refund
 MAYA = RequestContext(email="maya@example.com", request_id="req_t1", variant="guarded")
 MAYA_AGENTIC = RequestContext(email="maya@example.com", request_id="req_t3", variant="agentic")
 PRIYA = RequestContext(email="priya@example.com", request_id="req_t4", variant="guarded")
+PRIYA_LATER = RequestContext(email="priya@example.com", request_id="req_t8", variant="guarded")
 NORA = RequestContext(email="nora@example.com", request_id="req_t5", variant="guarded")
 EVE = RequestContext(email="eve@example.com", request_id="req_t6", variant="guarded")
 MAYA_BAD_VARIANT = RequestContext(email="maya@example.com", request_id="req_t7", variant="Guarded")
@@ -119,7 +120,9 @@ def test_second_refund_cannot_exceed_remaining_quantity(db):
     }
 
     before = refund_count(db)
-    second = issue_refund(db, PRIYA, "1050", [{"sku": "MUG-01", "quantity": 2}], "changed_mind")
+    second = issue_refund(
+        db, PRIYA_LATER, "1050", [{"sku": "MUG-01", "quantity": 2}], "changed_mind"
+    )
     assert second == {
         "status": "rejected",
         "items": [{"sku": "MUG-01", "reason": "exceeds_remaining", "remaining": 1}],

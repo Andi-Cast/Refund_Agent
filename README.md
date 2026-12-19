@@ -4,7 +4,7 @@ A Claude agent that handles customer refund requests for a fictional online stor
 
 The agent decides, but the code controls the money. Identity checks, quantities, amounts, the $500 approval limit and idempotency are all enforced in code and in Postgres, so a confused or manipulated model can't pay out what it shouldn't. An eval harness measures how well that holds up.
 
-> **Status:** in progress. The data layer, policy engine and refund logic are built and tested. The safety layer is in progress. The MCP server, agent, CLI and evals are next. See [Roadmap](#roadmap).
+> **Status:** in progress. The data layer, policy engine, refund logic and safety layer (idempotency, concurrency, rollback, lock timeout) are built and tested. The MCP server, agent, CLI and evals are next. See [Roadmap](#roadmap).
 
 ## What it does
 
@@ -80,7 +80,7 @@ Python 3.12 · uv · PostgreSQL 17 (Docker Compose) · psycopg 3 · plain SQL ·
 | 01 | Postgres in Docker, schema, seed data, sandbox database per test | ✅ done |
 | 02 | Policy text, eligibility rules, owner-only order lookups | ✅ done |
 | 03 | `issue_refund`: row lock, quantities, computed amounts, $500 approval, variants | ✅ done |
-| 04 | Refund safety: idempotency, concurrency, rollback, lock timeout | 🚧 in progress |
+| 04 | Refund safety: idempotency, concurrency, rollback, lock timeout | ✅ done |
 | 05 | MCP server with request context from the environment | ⏳ planned |
 | 06 | Agent, system prompt, structured `Decision`, logging, `refund-agent` CLI | ⏳ planned |
 | 07 | Failure handling for all 14 failure modes | ⏳ planned |

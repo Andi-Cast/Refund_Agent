@@ -206,3 +206,29 @@ erDiagram
 - in: `(conn, "req_8f3a21c0:1042", "b14a08ff…", {"status": "refunded", "refund_id": "R-0003", …})`
 - out: `None`; one row in `idempotency_keys` with `response` stored as `jsonb` and `created_on = today(conn)`
 - It doesn't commit: it runs inside `issue_refund`'s transaction, so the key and the refund rows are saved or undone together.
+
+### `context_from_env(env: Mapping[str, str]) -> tuple[str, RequestContext]` (`src/refund_agent/mcp_server.py`)
+- in: `{"DATABASE_URL": "postgresql://refund:refund@localhost:5433/t_3fa1c2", "SENDER_EMAIL": "maya@example.com", "REQUEST_ID": "req_8f3a21c0", "REFUND_VARIANT": "guarded"}`
+- out: `("postgresql://refund:refund@localhost:5433/t_3fa1c2", RequestContext(email="maya@example.com", request_id="req_8f3a21c0", variant="guarded"))`
+- edge: `SENDER_EMAIL` missing or empty → `ConfigError("SENDER_EMAIL is not set")` (same for the other 3 names)
+- edge: `REFUND_VARIANT="yolo"` → `ConfigError("REFUND_VARIANT must be guarded or agentic")`
+
+### `server_config(db_url: str, ctx: RequestContext) -> dict` (`src/refund_agent/mcp_server.py`)
+- in: `("postgresql://…/t_3fa1c2", RequestContext(email="maya@example.com", request_id="req_8f3a21c0", variant="guarded"))`
+- out: `{"refunds": {"command": sys.executable, "args": ["-m", "refund_agent.mcp_server"], "transport": "stdio", "env": {"DATABASE_URL": "postgresql://…/t_3fa1c2", "SENDER_EMAIL": "maya@example.com", "REQUEST_ID": "req_8f3a21c0", "REFUND_VARIANT": "guarded"}}}`
+- The MCP client merges `env` with a safe default environment (PATH and so on) before starting the process.
+
+### MCP tools (`src/refund_agent/mcp_server.py`): what Claude sees
+| Tool | Arguments (`inputSchema.properties`) | Calls |
+|---|---|---|
+| `get_order` | `order_id: str` | `orders.get_order(conn, ctx, order_id)` |
+| `list_orders` | none | `orders.list_orders(conn, ctx)` |
+| `issue_refund` | `order_id: str`, `items: list[RefundItem]`, `reason: "changed_mind" \| "damaged_on_arrival"` | `refunds.issue_refund(conn, ctx, order_id, [item.model_dump() …], reason)` |
+
+- `RefundItem` (Pydantic): `{"sku": str, "quantity": int}`, for example `{"sku": "HP-200", "quantity": 1}`.
+- No tool has an `email` or `request_id` argument (checked by `tests/test_mcp_smoke.py`).
+- A tool's result reaches the client as JSON text in `result.content[0].text`; `structuredContent` is `None` for these dict results.
+- Over MCP, arguments that fail the tool schema (a `reason` outside `Reason`, a non-int or bool `quantity`, an extra item key) come back as an MCP error result (`isError: true` with a validation message), not as the `invalid_argument` dict; `invalid_argument` still applies to checks the schema can't express (empty `items`, `quantity` < 1, duplicate `sku`).
+- edge: a server started with `SENDER_EMAIL=eve@example.com` → `get_order("1042")` returns `{"status": "not_found", "order_id": "1042"}`
+- edge: `issue_refund` called twice in one session (same `REQUEST_ID`) → the second result equals the first (replayed)
+

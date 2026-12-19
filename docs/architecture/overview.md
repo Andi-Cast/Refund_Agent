@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments.
 
 ```mermaid
 flowchart LR
@@ -48,6 +48,30 @@ flowchart LR
   refunds -->|"SELECT idempotency_keys"| sandbox
 ```
 
+### Tool server (`python -m refund_agent.mcp_server`)
+
+```mermaid
+flowchart LR
+  client["MCP client (MultiServerMCPClient)"]
+  subgraph srv["mcp_server.py (child process)"]
+    env["context_from_env(os.environ)"]
+    tools["tools: get_order, list_orders, issue_refund"]
+  end
+  fastmcp["FastMCP (mcp library)"]
+  ordersmod["orders.py"]
+  refundsmod["refunds.py"]
+  pgdb[("sandbox / refund_dev")]
+
+  client -->|"server_config(): python -m …, env vars"| srv
+  client <-->|"stdio: list_tools, call_tool"| fastmcp
+  fastmcp -->|"runs"| tools
+  tools -->|"RequestContext, db_url"| env
+  tools -->|"get_order, list_orders"| ordersmod
+  tools -->|"issue_refund"| refundsmod
+  ordersmod --> pgdb
+  refundsmod --> pgdb
+```
+
 | Part | Path | Job |
 |---|---|---|
 | Schema | `sql/schema.sql` | Tables, the refund id sequence and function, and the database's own checks |
@@ -60,6 +84,7 @@ flowchart LR
 | Order lookups | `src/refund_agent/orders.py` | `get_order` and `list_orders`: only the sender's own orders, with units still refundable |
 | Refunds | `src/refund_agent/refunds.py` | `issue_refund`: validates, locks the order, checks every item, computes the amount and the $500 rule, writes `refunds` + `refund_items` |
 | Idempotency | `src/refund_agent/idempotency.py` | `request_hash` (sha256 of the canonical request), `idempotency_key` (`<request_id>:<order_id>`), `save_response` (inserts into `idempotency_keys` inside the caller's transaction) |
+| MCP server | `src/refund_agent/mcp_server.py` | FastMCP app with 3 tools; `context_from_env` reads `DATABASE_URL`, `SENDER_EMAIL`, `REQUEST_ID`, `REFUND_VARIANT`; `server_config` builds the client's start-up config; run with `python -m refund_agent.mcp_server` |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -84,3 +109,5 @@ flowchart LR
 - `issue_refund` looks up the idempotency key **after** taking the order lock: same key and same request hash → the saved response is returned and nothing is written; same key with a different hash → `idempotency_conflict`.
 - Only `refunded` and `pending_approval` responses are saved, in the same transaction as the refund rows, so a rejected call can be retried with fewer items, and a crash before commit leaves no refund and no key behind.
 - If the order's lock isn't free within the connection's `lock_timeout` (5 s by default), `issue_refund` rolls back and returns `{"status": "error", "code": "timeout", …}` instead of raising. Any other exception rolls back and is re-raised.
+- The MCP tools take only what Claude chooses (`order_id`, `items`, `reason`). The sender email, request id, variant and database URL come from the server process's environment, so Claude can't read another customer's orders or pick its own request id.
+- The server checks its environment at start-up (`ConfigError` for a missing value or a variant other than `guarded`/`agentic`), and each tool call opens one connection and closes it.

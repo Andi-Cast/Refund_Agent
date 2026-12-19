@@ -88,3 +88,26 @@ sequenceDiagram
   R->>PG: COMMIT (any exception before this → ROLLBACK of all three tables, re-raised)
   R-->>C: {"status": "refunded", "refund_id": "R-0003", "amount": "89.00", …}
 ```
+
+## Claude calls a tool (`mcp_server.py` over stdio)
+
+```mermaid
+sequenceDiagram
+  participant A as agent (MCP client)
+  participant S as mcp_server.py (child process)
+  participant R as refunds.py
+  participant PG as Postgres
+  A->>S: start: python -m refund_agent.mcp_server, env from server_config(db_url, ctx)
+  S->>S: context_from_env(os.environ); bad env → ConfigError, process exits
+  A->>S: list_tools
+  S-->>A: get_order(order_id), list_orders(), issue_refund(order_id, items, reason)
+  A->>S: call_tool issue_refund {"order_id": "1042", "items": [{"sku": "HP-200", "quantity": 1}], "reason": "changed_mind"}
+  S->>S: Pydantic checks items; context_from_env(os.environ) → db_url, RequestContext
+  S->>PG: connect(db_url)
+  S->>R: issue_refund(conn, ctx, "1042", [{"sku": "HP-200", "quantity": 1}], "changed_mind")
+  R-->>S: {"status": "refunded", "refund_id": "R-0003", …}
+  S->>PG: close
+  S-->>A: the dict as JSON text in result.content[0].text
+  A->>S: session ends → the process stops
+```
+

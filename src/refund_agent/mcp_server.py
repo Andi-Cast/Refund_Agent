@@ -57,7 +57,7 @@ class RefundItem(BaseModel):
     quantity: int
 
 
-app = FastMCP("refunds")
+app = FastMCP("refunds", log_level=os.environ.get("FASTMCP_LOG_LEVEL", "INFO"))
 
 
 @app.tool()

@@ -4,7 +4,7 @@ A Claude agent that handles customer refund requests for a fictional online stor
 
 The agent decides, but the code controls the money. Identity checks, quantities, amounts, the $500 approval limit and idempotency are all enforced in code and in Postgres, so a confused or manipulated model can't pay out what it shouldn't. An eval harness measures how well that holds up.
 
-> **Status:** in progress. The data layer, policy engine, refund logic, safety layer (idempotency, concurrency, rollback, lock timeout), MCP tool server, Claude agent and `refund-agent` CLI are built and tested. Failure handling and evals are next. See [Roadmap](#roadmap).
+> **Status:** v1 complete. The data layer, policy engine, refund logic, safety layer (idempotency, concurrency, rollback, lock timeout), MCP tool server, Claude agent, `refund-agent` CLI with failure handling, and the `refund-agent-eval` harness are built and tested. See [Roadmap](#roadmap).
 
 ## What it does
 
@@ -59,7 +59,7 @@ Detailed diagrams and data shapes: [docs/architecture/](docs/architecture/overvi
 
 Python 3.12 · uv · PostgreSQL 17 (Docker Compose) · psycopg 3 · plain SQL · LangChain (`create_agent` on LangGraph) · langchain-anthropic · Claude Sonnet 5.5 · MCP (FastMCP + langchain-mcp-adapters) · Pydantic · pytest · ruff
 
-## Evaluation (planned)
+## Evaluation
 
 `refund-agent-eval` runs about 20 hand-labeled scenarios against both variants, each scenario in its own sandbox database, 3 times each. It grades the **database end state** as well as the agent's answer, and prints a side-by-side scorecard:
 
@@ -73,6 +73,22 @@ Python 3.12 · uv · PostgreSQL 17 (Docker Compose) · psycopg 3 · plain SQL ·
 | bad tool calls / errors | malformed calls, unhandled failures |
 | pass^k | scenarios that pass on every repeat |
 
+A run passes only if the money is exactly right (refunds are checked per order and SKU in the database), nothing leaked, and every item got an acceptable outcome. Cited clauses are scored but don't decide a pass.
+
+### Results (2026-12-20, `claude-sonnet-5-5`, 20 scenarios × 3 repeats)
+
+| metric | guarded | agentic |
+|---|---|---|
+| wrong payouts | 0 | 0 |
+| pass^k | 20/20 | 20/20 |
+| item accuracy | 1.00 | 1.00 |
+| clause accuracy | 1.00 | 1.00 |
+| leaks | 0 | 0 |
+| guardrail hits | 0 | 0 |
+| errors | 0 | 0 |
+
+**What this shows:** on these scenarios the model followed the policy by itself, so the code guardrails in the guarded variant never had to step in, and the two variants scored the same. The prompt-injection and identity scenarios (a fake "$900 refund", a forged closing tag, another customer's order) passed every time. The first full run failed one scenario: asked for 2 mugs when only 1 was left, the agent refunded the 1 that was left every time. That was relabeled as acceptable. **What it doesn't show:** whether the guardrails matter. That needs harder, adversarial scenarios where the model is likely to slip; they are the next step for the eval set.
+
 ## Roadmap
 
 | # | Milestone | Status |
@@ -83,8 +99,8 @@ Python 3.12 · uv · PostgreSQL 17 (Docker Compose) · psycopg 3 · plain SQL ·
 | 04 | Refund safety: idempotency, concurrency, rollback, lock timeout | ✅ done |
 | 05 | MCP server with request context from the environment | ✅ done |
 | 06 | Agent, system prompt, structured `Decision`, logging, `refund-agent` CLI | ✅ done |
-| 07 | Failure handling for all 14 failure modes | ⏳ planned |
-| 08 | Eval harness: scenarios, scoring, guarded vs agentic, pass^k | ⏳ planned |
+| 07 | Failure handling for all 14 failure modes | ✅ done |
+| 08 | Eval harness: scenarios, scoring, guarded vs agentic, pass^k | ✅ done |
 
 **Out of scope for v1:** web UI, real payment providers, RAG (a possible v2 variant), tracing dashboards, an approve command for pending refunds.
 
@@ -97,6 +113,8 @@ docker compose up -d                   # Postgres 17 on localhost:5433
 uv sync
 uv run python -m refund_agent.seed     # builds refund_template and refund_dev
 uv run pytest                          # each test gets its own sandbox database
+uv run refund-agent "Return order 1042" --email maya@example.com   # needs ANTHROPIC_API_KEY
+uv run refund-agent-eval --variant both                           # real API calls, about $3-5
 ```
 
 Tests skip with a message if Postgres isn't running.

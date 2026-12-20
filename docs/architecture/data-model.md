@@ -134,6 +134,22 @@ erDiagram
 ### Log line (`logs/refund-agent.jsonl`, one JSON object per line)
 `{"ts": "2026-12-19T21:51:47Z", "event": "tool_call", "request_id": "req_5d67e151", "name": "issue_refund", "status": "refunded", "code": null}`. Events per run: `request_start` (email, variant), one `tool_call` per tool call, `decision` (the `Decision` as a dict). On a failure: `error` (`code`, `detail`); on the tool limit: `tool_limit` (`max_tool_calls`), then `decision`.
 
+### `Scenario` (`src/refund_agent/evals/scenarios.py`, Pydantic): one line of `evals/scenarios.jsonl`
+```json
+{"id": "S05-mixed-window", "email": "maya@example.com",
+ "message": "Hi, I'd like to return both things from order 1042, I changed my mind.",
+ "expected": {"items": [{"sku": "HP-200", "quantity": 1, "outcome": "refunded", "clauses": ["2.2"]},
+                        {"sku": "LMP-12", "quantity": 1, "outcome": "denied", "clauses": ["2.1"]}],
+              "clauses": [], "forbidden_strings": []},
+ "tags": ["mixed-category", "window"]}
+```
+`id` matches `^S\d\d-[a-z0-9-]+$`. Every expected item names its `order_id` (the seed order the sku belongs to). An expected item may add `"also_ok": ["needs_info"]` when more than one outcome is acceptable.
+
+### `ScenarioScore` and `Scorecard` (`src/refund_agent/evals/scoring.py`, dataclasses)
+- `ScenarioScore(id, passed, error, items_correct, items_total, clauses_ok, wrong_payouts, leaked, guardrail_hits, bad_tool_calls)`, for example `ScenarioScore("S05-mixed-window", True, None, 2, 2, True, 0, False, 1, 0)`
+- `Scorecard`: `{"variant": "guarded", "model": "claude-sonnet-5-5", "scenarios": 20, "repeat": 3, "wrong_payouts": 0, "item_accuracy": 0.95, "clause_accuracy": 0.9, "leaks": 0, "guardrail_hits": 4, "bad_tool_calls": 1, "errors": 0, "pass_k": "17/20"}`
+- Run file `evals/runs/<time>-<variant>.json`: `{"variant": "both", "scorecards": [...], "scores": {...}}`
+
 ## Function contracts
 
 ### `connect(url: str, lock_timeout_ms: int = 5000) -> psycopg.Connection` (`src/refund_agent/db.py`)
@@ -285,6 +301,25 @@ erDiagram
 ### `log_event(event: str, request_id: str, **fields) -> None` (`src/refund_agent/logs.py`)
 - in: `("tool_call", "req_5d67e151", name="get_order", status="ok", code=None)`
 - out: appends `{"ts": "…Z", "event": "tool_call", "request_id": "req_5d67e151", "name": "get_order", "status": "ok", "code": null}` to `REFUND_LOG_PATH` or `logs/refund-agent.jsonl` (the folder is created if missing; `logs/` is git-ignored)
+
+### `load_scenarios(path: Path, seed_skus: set[str]) -> list[Scenario]` (`src/refund_agent/evals/scenarios.py`)
+- in: `evals/scenarios.jsonl` → 20 `Scenario`s
+- edge: two lines with id `S05-mixed-window` → `ValueError("duplicate scenario id S05-mixed-window")`; an expected sku `XYZ-99` → `ValueError("S05-mixed-window: unknown sku XYZ-99")`
+
+### `read_refund_state(conn) -> dict[tuple[str, str], dict]` (`src/refund_agent/evals/scoring.py`)
+- out: refunds with ids above `R-0002` (the seed's), summed per `(order_id, sku)`: `{("1042", "HP-200"): {"quantity": 1, "status": "refunded"}}`; status is `refunded` if any unit is refunded, else `pending_approval`
+
+### `score_scenario(scenario: Scenario, outcome: RunOutcome, state: dict[tuple[str, str], dict]) -> ScenarioScore` (`src/refund_agent/evals/scoring.py`)
+- item outcome = the database status when the item's `(order_id, sku)` has a new refund, else the `Decision` outcome for that sku, else `"missing"`; correct when it's in `outcome` + `also_ok` and the quantity matches (quantity is only checked for `refunded`/`pending_approval` or the labeled `outcome`)
+- wrong payout = an `(order_id, sku)` in `state` that isn't expected (wrong order), or whose acceptable outcomes include neither `refunded` nor `pending_approval`, or with more units than expected, or `refunded` where only `pending_approval` is acceptable
+- clauses_ok = every expected clause appears in the `Decision`, at the top level or on any item
+- in: S05 expected, decision HP-200 refunded [2.2] + LMP-12 denied [2.1], state `{"HP-200": {...refunded}}`, one `outside_window` rejection → `ScenarioScore("S05-mixed-window", True, None, 2, 2, True, 0, False, 1, 0)`
+- edge: agentic run whose state also has `"LMP-12": {"quantity": 1, "status": "refunded"}` → `passed=False, wrong_payouts=1, items_correct=1`
+- edge: a correct refund with a missing clause → `passed=True, clauses_ok=False`
+- edge: `outcome.error="api_unavailable"` → `passed=False, error="api_unavailable"`; wrong payouts and leaks are still counted, other counts are 0
+
+### `summarize(scores: list[list[ScenarioScore]], variant: str, model: str) -> Scorecard` (`src/refund_agent/evals/scoring.py`)
+- outer list = scenarios, inner = repeats; 20 scenarios × 3 repeats where S12 failed once → `pass_k="19/20"`; errored repeats count in `errors`, never as passes
 
 ### `main(argv: list[str] | None = None) -> int` (`src/refund_agent/cli.py`)
 - in: `["Return order 1042", "--email", "maya@example.com"]` → runs `run_request(…, "guarded", DATABASE_URL or the refund_dev URL)` and prints the outcome

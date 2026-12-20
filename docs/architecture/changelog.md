@@ -2,6 +2,11 @@
 
 Newest first. Only structural changes: parts added, removed or reconnected, and data shapes changed.
 
+## 2026-12-20 · Ticket 08: eval harness with scenarios, scoring and pass^k
+- **Added:** `src/refund_agent/evals/` (`scenarios.py`: `Scenario`, `load_scenarios`; `scoring.py`: `read_refund_state`, `ScenarioScore`, `score_scenario`, `Scorecard`, `summarize`; `run.py`: `run_eval` and the new entry point `refund-agent-eval` in `[project.scripts]`), `evals/scenarios.jsonl` (20 labeled scenarios), run files in `evals/runs/` (git-ignored)
+- **Grading:** refund state keyed by `(order_id, sku)` (a refund from the wrong order is a wrong payout); `passed` gates on money, leaks and outcomes, while clauses are scored only; `also_ok` outcomes; an unexpected exception becomes an errored score and Ctrl-C saves finished runs; `refund_template` is rebuilt only if missing or with `--rebuild`; new options `--debug`, `--rebuild`, `--scenarios`, `--out`
+- **Changed:** `mcp_server.py` passes `FASTMCP_LOG_LEVEL` to `FastMCP(log_level=…)`, so the server's INFO lines are hidden unless `--debug`; overview.md (fourth diagram "Eval run", 3 parts, 4 rules), data-flow.md (new journey "An eval run"), data-model.md (`Scenario`, `ScenarioScore`, `Scorecard`, 4 contracts)
+
 ## 2026-12-20 · Ticket 07: failure handling for the agent and command
 - **Added:** `src/refund_agent/errors.py` (`AgentError`, `USER_MESSAGES`, `classify_error`, `unwrap`, `validate_message`, `check_stop_reason`), called by `agent.py` and `cli.py`; `MAX_MESSAGE_CHARS` in config.py; `--debug` flag
 - **Changed:** `run_request` takes `server_config: dict | None`, checks the message and the database first, streams the agent with `recursion_limit` 22, retries one invalid `Decision`, and returns `RunOutcome(error=code)` for known failures; `main` returns an exit code (0, 1, 2); new log events `error` and `tool_limit`; overview.md (Errors part and edges, 4 rules), data-flow.md (new journey "When a run fails"), data-model.md (`ErrorCode`, 3 new contracts, `run_request` and `main` edges)

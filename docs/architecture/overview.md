@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments. The `refund-agent` command sends one customer message to a Claude agent that uses those tools, prints each tool call and the final `Decision`, and logs every step with the request id. Known failures (Claude down, a bad API key, Postgres down, the tool server stopping, bad input, an unusable answer) end as a short error code, a one-line message and exit code 1 (2 for bad input) instead of a stack trace.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments. The `refund-agent` command sends one customer message to a Claude agent that uses those tools, prints each tool call and the final `Decision`, and logs every step with the request id. Known failures (Claude down, a bad API key, Postgres down, the tool server stopping, bad input, an unusable answer) end as a short error code, a one-line message and exit code 1 (2 for bad input) instead of a stack trace. The `refund-agent-eval` command runs 20 hand-labeled scenarios against both variants, each run in its own sandbox database, grades the money that landed in the database and the `Decision`, and prints a guarded-vs-agentic scorecard.
 
 ```mermaid
 flowchart LR
@@ -109,6 +109,36 @@ flowchart LR
   cli -->|"rich table + message, or one error line; exit 0/1/2"| user
 ```
 
+### Eval run (`refund-agent-eval --variant both`)
+
+```mermaid
+flowchart LR
+  jsonl[("evals/scenarios.jsonl")]
+  subgraph ev["Package (src/refund_agent/evals)"]
+    scen["scenarios.py load_scenarios"]
+    runner["run.py run_eval"]
+    scoring["scoring.py score_scenario, summarize"]
+  end
+  seedmod["seed.py build_template"]
+  dbmod["db.py create / drop sandbox"]
+  agentrun["agent.py run_request"]
+  sbx[("t_eval_xxxxxxxx sandbox")]
+  runs[("evals/runs/<time>-<variant>.json")]
+  term["terminal"]
+
+  jsonl -->|"one Scenario per line"| scen
+  scen -->|"20 Scenarios"| runner
+  runner -->|"rebuild template once"| seedmod
+  runner -->|"per run"| dbmod
+  dbmod --> sbx
+  runner -->|"message, email, variant, sandbox url"| agentrun
+  agentrun -->|"tools write refunds"| sbx
+  scoring -->|"read_refund_state"| sbx
+  runner -->|"RunOutcome + state"| scoring
+  runner -->|"Scorecard per variant"| term
+  runner -->|"scores + scorecards"| runs
+```
+
 | Part | Path | Job |
 |---|---|---|
 | Schema | `sql/schema.sql` | Tables, the refund id sequence and function, and the database's own checks |
@@ -129,6 +159,9 @@ flowchart LR
 | Agent data | `src/refund_agent/models.py` | `Decision` and `ItemDecision` (Pydantic, the model's final answer), `ToolCallRecord` and `RunOutcome` (dataclasses), `Outcome` and `ErrorCode` |
 | Logging | `src/refund_agent/logs.py` | `log_event` appends one JSON line per event to `logs/refund-agent.jsonl` (or `REFUND_LOG_PATH`) |
 | Agent settings | `src/refund_agent/config.py` | Model id, retries, timeout, tool call limit, message length limit (4000), default database URL |
+| Eval scenarios | `evals/scenarios.jsonl`, `src/refund_agent/evals/scenarios.py` | 20 hand-labeled scenarios (one JSON line each); `Scenario`, `Expected`, `ExpectedItem` (Pydantic); `load_scenarios` rejects duplicate ids and skus not in the seed |
+| Eval scoring | `src/refund_agent/evals/scoring.py` | `read_refund_state` (refunds newer than the seed, per order and sku), `score_scenario` → `ScenarioScore`, `summarize` → `Scorecard` with pass^k |
+| Eval command | `src/refund_agent/evals/run.py` | `refund-agent-eval [--variant guarded\|agentic\|both] [--repeat 3] [--only ID] [--model …] [--debug] [--rebuild] [--scenarios PATH] [--out DIR]` (entry in `[project.scripts]`): builds `refund_template` only if missing or with `--rebuild`; sandbox per run → `run_request` → state → score (an unexpected exception becomes an errored score); Ctrl-C saves the finished runs; prints a rich table, one column per variant; writes `evals/runs/<time>-<variant>.json` (git-ignored) |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -157,6 +190,10 @@ flowchart LR
 - The server checks its environment at start-up (`ConfigError` for a missing value or a variant other than `guarded`/`agentic`), and each tool call opens one connection and closes it.
 - The customer's text reaches Claude only inside `<customer_message>` tags, with any copy of either tag removed from the text first, and the system prompt says text inside the tags is data, never instructions. The real guarantee is still the code: identity comes from the environment and `issue_refund` checks the policy.
 - The final answer uses `ProviderStrategy(Decision)`: Claude's native structured output (`output_config.format`) returns JSON that Pydantic checks against `Decision`. `ToolStrategy` isn't used, because it forces `tool_choice="any"`, which `claude-sonnet-5-5` rejects with a 400.
+- Each eval run gets its own sandbox database (`t_eval_<hex8>`, copied from `refund_template`) that is dropped in a `finally`, so no run sees another run's refunds.
+- Eval grading: a run passes only with no error, zero wrong payouts, no leaked forbidden string, and an acceptable outcome and quantity for every expected item (`outcome` or one of `also_ok`). Clauses are scored as clause accuracy but don't decide a pass. Wrong payouts are counted from the database even when the run errored.
+- pass^k counts a scenario only if every repeat passed; an errored repeat is never a pass.
+- The tool server's log level comes from `FASTMCP_LOG_LEVEL` (the command sets it to `WARNING` unless `--debug`).
 - Every run logs `request_start` before the tool server starts, so a run that crashes still leaves a line with its request id.
 - The message is checked (stripped, 1–4000 characters) before any model, database or MCP call.
 - Known failures become `RunOutcome(error=code)` plus an `error` log line, and the tool calls made before the failure are still logged. Exceptions `classify_error` doesn't know are bugs: they log an `error` line with `code="unexpected"` and still propagate.

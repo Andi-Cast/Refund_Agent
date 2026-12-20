@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 refund-agent = "refund_agent.cli:main"
+refund-agent-eval = "refund_agent.evals.run:main"
 
 [dependency-groups]
 dev = [

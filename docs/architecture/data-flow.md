@@ -144,6 +144,31 @@ sequenceDiagram
   C-->>U: request id, tool lines, decision table, refunds: R-0003, customer message
 ```
 
+## An eval run (`refund-agent-eval --variant both`)
+
+```mermaid
+sequenceDiagram
+  actor U as terminal
+  participant R as evals/run.py
+  participant DB as Postgres
+  participant A as agent.py
+  participant S as evals/scoring.py
+  U->>R: refund-agent-eval --variant both --repeat 3
+  R->>DB: build_template if refund_template is missing (or --rebuild), read seed skus
+  R->>R: load_scenarios(evals/scenarios.jsonl) → 20 Scenarios
+  loop each variant × scenario × repeat
+    R->>DB: create_sandbox t_eval_1a2b3c4d
+    R->>A: run_request(message, email, variant, sandbox url, request_id="S05-mixed-window-r1")
+    A-->>R: RunOutcome
+    R->>DB: read_refund_state → {("1042", "HP-200"): {"quantity": 1, "status": "refunded"}}
+    R->>DB: drop_sandbox (in finally)
+    R->>S: score_scenario(scenario, outcome, state) → ScenarioScore
+  end
+  R->>S: summarize(scores, variant, model) → Scorecard
+  R-->>U: table: wrong payouts, pass^k, accuracies, leaks, failed ids
+  R->>R: write evals/runs/2026-12-20T12-24-40-both.json
+```
+
 ## When a run fails (`refund-agent` with Postgres stopped)
 
 ```mermaid

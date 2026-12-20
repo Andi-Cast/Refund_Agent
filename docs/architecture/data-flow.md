@@ -111,3 +111,35 @@ sequenceDiagram
   A->>S: session ends → the process stops
 ```
 
+## A customer message end to end (`refund-agent`)
+
+```mermaid
+sequenceDiagram
+  actor U as terminal
+  participant C as cli.py
+  participant A as agent.py
+  participant L as LangChain agent
+  participant M as Claude API
+  participant S as tool server
+  U->>C: refund-agent "return both things from order 1042" --email maya@example.com
+  C->>A: run_request(message, "maya@example.com", "guarded", DATABASE_URL)
+  A->>A: request_id = "req_5d67e151", RequestContext, log request_start
+  A->>S: start (server_config), load_mcp_tools → get_order, list_orders, issue_refund
+  A->>L: create_agent(model, tools, system prompt with policy, ProviderStrategy(Decision))
+  A->>L: ainvoke(<customer_message>…</customer_message>)
+  L->>M: messages + tool schemas + Decision JSON schema
+  M-->>L: tool call get_order {"order_id": "1042"}
+  L->>S: call_tool get_order
+  S-->>L: {"status": "ok", "order": {…}}
+  L->>M: tool result
+  M-->>L: tool call issue_refund {HP-200 ×1, changed_mind}
+  L->>S: call_tool issue_refund
+  S-->>L: {"status": "refunded", "refund_id": "R-0003", …}
+  L->>M: tool result
+  M-->>L: JSON matching Decision (HP-200 refunded, LMP-12 denied)
+  L-->>A: {"messages": […], "structured_response": Decision(…)}
+  A->>S: session ends → the process stops
+  A->>A: records_from(messages), log tool_call ×2, log decision
+  A-->>C: RunOutcome(request_id, decision, tool_calls)
+  C-->>U: request id, tool lines, decision table, refunds: R-0003, customer message
+```

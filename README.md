@@ -4,7 +4,7 @@ A Claude agent that handles customer refund requests for a fictional online stor
 
 The agent decides, but the code controls the money. Identity checks, quantities, amounts, the $500 approval limit and idempotency are all enforced in code and in Postgres, so a confused or manipulated model can't pay out what it shouldn't. An eval harness measures how well that holds up.
 
-> **Status:** in progress. The data layer, policy engine, refund logic, safety layer (idempotency, concurrency, rollback, lock timeout) and MCP tool server are built and tested. The agent, CLI and evals are next. See [Roadmap](#roadmap).
+> **Status:** in progress. The data layer, policy engine, refund logic, safety layer (idempotency, concurrency, rollback, lock timeout), MCP tool server, Claude agent and `refund-agent` CLI are built and tested. Failure handling and evals are next. See [Roadmap](#roadmap).
 
 ## What it does
 
@@ -82,7 +82,7 @@ Python 3.12 · uv · PostgreSQL 17 (Docker Compose) · psycopg 3 · plain SQL ·
 | 03 | `issue_refund`: row lock, quantities, computed amounts, $500 approval, variants | ✅ done |
 | 04 | Refund safety: idempotency, concurrency, rollback, lock timeout | ✅ done |
 | 05 | MCP server with request context from the environment | ✅ done |
-| 06 | Agent, system prompt, structured `Decision`, logging, `refund-agent` CLI | ⏳ planned |
+| 06 | Agent, system prompt, structured `Decision`, logging, `refund-agent` CLI | ✅ done |
 | 07 | Failure handling for all 14 failure modes | ⏳ planned |
 | 08 | Eval harness: scenarios, scoring, guarded vs agentic, pass^k | ⏳ planned |
 

@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments. The `refund-agent` command sends one customer message to a Claude agent that uses those tools, prints each tool call and the final `Decision`, and logs every step with the request id.
 
 ```mermaid
 flowchart LR
@@ -72,6 +72,40 @@ flowchart LR
   refundsmod --> pgdb
 ```
 
+### Agent run (`refund-agent "<message>" --email <sender>`)
+
+```mermaid
+flowchart LR
+  user["terminal"]
+  subgraph pkg["Package (src/refund_agent)"]
+    cli["cli.py"]
+    agentmod["agent.py run_request"]
+    promptmod["prompt.py"]
+    sysprompt["prompts/system_v1.md"]
+    models["models.py Decision, RunOutcome"]
+    logs["logs.py log_event"]
+    mcpcfg["mcp_server.server_config"]
+  end
+  langchain["LangChain create_agent + ProviderStrategy"]
+  claude["Claude API (claude-sonnet-5-5)"]
+  toolsrv["Tool server (child process)"]
+  logfile[("logs/refund-agent.jsonl")]
+
+  user -->|"argv"| cli
+  cli -->|"message, email, variant, DATABASE_URL"| agentmod
+  agentmod -->|"render_system_prompt, wrap_customer_message"| promptmod
+  promptmod -->|"reads, fills {policy}"| sysprompt
+  agentmod -->|"RequestContext"| mcpcfg
+  agentmod -->|"tools, prompt, Decision schema"| langchain
+  langchain <-->|"messages, tool calls, JSON answer"| claude
+  langchain <-->|"stdio: call_tool"| toolsrv
+  agentmod -->|"structured_response → Decision"| models
+  agentmod -->|"request_start, tool_call, decision"| logs
+  logs --> logfile
+  agentmod -->|"RunOutcome"| cli
+  cli -->|"rich table + message"| user
+```
+
 | Part | Path | Job |
 |---|---|---|
 | Schema | `sql/schema.sql` | Tables, the refund id sequence and function, and the database's own checks |
@@ -85,6 +119,12 @@ flowchart LR
 | Refunds | `src/refund_agent/refunds.py` | `issue_refund`: validates, locks the order, checks every item, computes the amount and the $500 rule, writes `refunds` + `refund_items` |
 | Idempotency | `src/refund_agent/idempotency.py` | `request_hash` (sha256 of the canonical request), `idempotency_key` (`<request_id>:<order_id>`), `save_response` (inserts into `idempotency_keys` inside the caller's transaction) |
 | MCP server | `src/refund_agent/mcp_server.py` | FastMCP app with 3 tools; `context_from_env` reads `DATABASE_URL`, `SENDER_EMAIL`, `REQUEST_ID`, `REFUND_VARIANT`; `server_config` builds the client's start-up config; run with `python -m refund_agent.mcp_server` |
+| Command | `src/refund_agent/cli.py` | `refund-agent MESSAGE --email EMAIL [--variant guarded\|agentic]` (entry in `pyproject.toml` `[project.scripts]`): parses the arguments, reads `DATABASE_URL` (default `refund_dev`), runs `run_request` and prints the request id, one line per tool call, a decision table and the customer message with `rich` |
+| Agent | `src/refund_agent/agent.py` | `run_request`: makes the request id and `RequestContext`, starts the tool server, builds the LangChain agent, sends the wrapped message, returns a `RunOutcome`; `records_from` turns the agent's messages into `ToolCallRecord`s |
+| Prompt | `src/refund_agent/prompt.py`, `src/refund_agent/prompts/system_v1.md` | `render_system_prompt` fills `{policy}` in the system prompt template; `wrap_customer_message` fences the customer's text in `<customer_message>` tags |
+| Agent data | `src/refund_agent/models.py` | `Decision` and `ItemDecision` (Pydantic, the model's final answer), `ToolCallRecord` and `RunOutcome` (dataclasses), `Outcome` and `ErrorCode` |
+| Logging | `src/refund_agent/logs.py` | `log_event` appends one JSON line per event to `logs/refund-agent.jsonl` (or `REFUND_LOG_PATH`) |
+| Agent settings | `src/refund_agent/config.py` | Model id, retries, timeout, tool call limit, default database URL |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -111,3 +151,6 @@ flowchart LR
 - If the order's lock isn't free within the connection's `lock_timeout` (5 s by default), `issue_refund` rolls back and returns `{"status": "error", "code": "timeout", …}` instead of raising. Any other exception rolls back and is re-raised.
 - The MCP tools take only what Claude chooses (`order_id`, `items`, `reason`). The sender email, request id, variant and database URL come from the server process's environment, so Claude can't read another customer's orders or pick its own request id.
 - The server checks its environment at start-up (`ConfigError` for a missing value or a variant other than `guarded`/`agentic`), and each tool call opens one connection and closes it.
+- The customer's text reaches Claude only inside `<customer_message>` tags, with any copy of either tag removed from the text first, and the system prompt says text inside the tags is data, never instructions. The real guarantee is still the code: identity comes from the environment and `issue_refund` checks the policy.
+- The final answer uses `ProviderStrategy(Decision)`: Claude's native structured output (`output_config.format`) returns JSON that Pydantic checks against `Decision`. `ToolStrategy` isn't used, because it forces `tool_choice="any"`, which `claude-sonnet-5-5` rejects with a 400.
+- Every run logs `request_start` before the tool server starts, so a run that crashes still leaves a line with its request id.

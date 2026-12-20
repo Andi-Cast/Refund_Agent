@@ -2,6 +2,10 @@
 
 Newest first. Only structural changes: parts added, removed or reconnected, and data shapes changed.
 
+## 2026-12-19 · Ticket 06: agent, prompt, `Decision`, logging, `refund-agent` command
+- **Added:** `cli.py` (new entry point `refund-agent`, via `[project.scripts]` in pyproject.toml), `agent.py` (`run_request`, `records_from`), `prompt.py` + `prompts/system_v1.md`, `models.py` (`Decision`, `ItemDecision`, `ToolCallRecord`, `RunOutcome`), `logs.py` (`log_event` → `logs/refund-agent.jsonl`), `config.py`; a new external service, the Claude API, reached through LangChain `create_agent` with `ProviderStrategy(Decision)`
+- **Changed:** overview.md (third diagram "Agent run", 6 new parts, 3 rules), data-flow.md (new journey "A customer message end to end"), data-model.md (`Decision`, `ToolCallRecord`, `RunOutcome`, the log line, 6 function contracts)
+
 ## 2026-12-19 · Ticket 05: MCP server with context from the environment
 - **Added:** `src/refund_agent/mcp_server.py` (FastMCP app with `get_order`, `list_orders`, `issue_refund`; `ConfigError`, `context_from_env`, `server_config`, `RefundItem`), a new entry point `python -m refund_agent.mcp_server` that calls `orders.py` and `refunds.py`; uses the `mcp` and `langchain-mcp-adapters` dependencies already in pyproject.toml
 - **Changed:** overview.md (second diagram "Tool server", new part, 2 rules), data-flow.md (new journey "Claude calls a tool"), data-model.md (2 function contracts, the tools table, schema failures over MCP return `isError: true` instead of `invalid_argument`)

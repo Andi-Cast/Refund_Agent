@@ -1,6 +1,6 @@
 # Architecture overview
 
-A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments. The `refund-agent` command sends one customer message to a Claude agent that uses those tools, prints each tool call and the final `Decision`, and logs every step with the request id.
+A refund agent for an online store. So far it has the data layer and the policy: Postgres runs in Docker and holds orders and refunds, a seed script builds a seeded template database, every test gets its own copy of that template, the written policy and its eligibility rules live side by side, order lookups only show a customer their own orders, and one function issues a refund for several items of an order in a single locked transaction. Retries of the same request replay the saved answer instead of paying twice, and a refund that can't get the order's lock in time returns a clean `timeout`. An MCP server offers `get_order`, `list_orders` and `issue_refund` as tools for Claude, and takes who is asking from its environment, never from the tool arguments. The `refund-agent` command sends one customer message to a Claude agent that uses those tools, prints each tool call and the final `Decision`, and logs every step with the request id. Known failures (Claude down, a bad API key, Postgres down, the tool server stopping, bad input, an unusable answer) end as a short error code, a one-line message and exit code 1 (2 for bad input) instead of a stack trace.
 
 ```mermaid
 flowchart LR
@@ -85,6 +85,7 @@ flowchart LR
     models["models.py Decision, RunOutcome"]
     logs["logs.py log_event"]
     mcpcfg["mcp_server.server_config"]
+    errors["errors.py classify_error, USER_MESSAGES"]
   end
   langchain["LangChain create_agent + ProviderStrategy"]
   claude["Claude API (claude-sonnet-5-5)"]
@@ -102,8 +103,10 @@ flowchart LR
   agentmod -->|"structured_response → Decision"| models
   agentmod -->|"request_start, tool_call, decision"| logs
   logs --> logfile
-  agentmod -->|"RunOutcome"| cli
-  cli -->|"rich table + message"| user
+  agentmod -->|"validate_message, check_stop_reason, classify_error"| errors
+  agentmod -->|"RunOutcome (decision or error code)"| cli
+  cli -->|"USER_MESSAGES[code]"| errors
+  cli -->|"rich table + message, or one error line; exit 0/1/2"| user
 ```
 
 | Part | Path | Job |
@@ -119,12 +122,13 @@ flowchart LR
 | Refunds | `src/refund_agent/refunds.py` | `issue_refund`: validates, locks the order, checks every item, computes the amount and the $500 rule, writes `refunds` + `refund_items` |
 | Idempotency | `src/refund_agent/idempotency.py` | `request_hash` (sha256 of the canonical request), `idempotency_key` (`<request_id>:<order_id>`), `save_response` (inserts into `idempotency_keys` inside the caller's transaction) |
 | MCP server | `src/refund_agent/mcp_server.py` | FastMCP app with 3 tools; `context_from_env` reads `DATABASE_URL`, `SENDER_EMAIL`, `REQUEST_ID`, `REFUND_VARIANT`; `server_config` builds the client's start-up config; run with `python -m refund_agent.mcp_server` |
-| Command | `src/refund_agent/cli.py` | `refund-agent MESSAGE --email EMAIL [--variant guarded\|agentic]` (entry in `pyproject.toml` `[project.scripts]`): parses the arguments, reads `DATABASE_URL` (default `refund_dev`), runs `run_request` and prints the request id, one line per tool call, a decision table and the customer message with `rich` |
-| Agent | `src/refund_agent/agent.py` | `run_request`: makes the request id and `RequestContext`, starts the tool server, builds the LangChain agent, sends the wrapped message, returns a `RunOutcome`; `records_from` turns the agent's messages into `ToolCallRecord`s |
+| Command | `src/refund_agent/cli.py` | `refund-agent MESSAGE --email EMAIL [--variant guarded\|agentic] [--debug]` (entry in `pyproject.toml` `[project.scripts]`): parses the arguments, reads `DATABASE_URL` (default `refund_dev`), runs `run_request` and prints the request id, one line per tool call, a decision table and the customer message with `rich`; on an error prints `USER_MESSAGES[code]`; exits 0, 1 (error) or 2 (`invalid_input`); `--debug` shows tracebacks and the INFO logs of httpx and the tool server |
+| Agent | `src/refund_agent/agent.py` | `run_request`: makes the request id and `RequestContext`, checks the message and the database, starts the tool server, builds the LangChain agent, streams it with a recursion limit, retries one invalid `Decision`, returns a `RunOutcome` with a decision or an error code; `records_from` turns the agent's messages into `ToolCallRecord`s |
+| Errors | `src/refund_agent/errors.py` | `AgentError(code, detail)`, `USER_MESSAGES` (one line per `ErrorCode`), `known_code` and `classify_error` (outside exception → `ErrorCode`, unknown → re-raised), `unwrap` (finds the first known error inside nested exception groups), `validate_message`, `check_stop_reason` |
 | Prompt | `src/refund_agent/prompt.py`, `src/refund_agent/prompts/system_v1.md` | `render_system_prompt` fills `{policy}` in the system prompt template; `wrap_customer_message` fences the customer's text in `<customer_message>` tags |
 | Agent data | `src/refund_agent/models.py` | `Decision` and `ItemDecision` (Pydantic, the model's final answer), `ToolCallRecord` and `RunOutcome` (dataclasses), `Outcome` and `ErrorCode` |
 | Logging | `src/refund_agent/logs.py` | `log_event` appends one JSON line per event to `logs/refund-agent.jsonl` (or `REFUND_LOG_PATH`) |
-| Agent settings | `src/refund_agent/config.py` | Model id, retries, timeout, tool call limit, default database URL |
+| Agent settings | `src/refund_agent/config.py` | Model id, retries, timeout, tool call limit, message length limit (4000), default database URL |
 | Test fixtures | `tests/conftest.py` | Builds the template once per run and gives each test a fresh sandbox and connection |
 | Postgres | `docker-compose.yml` | `postgres:17` on host port 5433, user and password `refund` |
 
@@ -154,3 +158,7 @@ flowchart LR
 - The customer's text reaches Claude only inside `<customer_message>` tags, with any copy of either tag removed from the text first, and the system prompt says text inside the tags is data, never instructions. The real guarantee is still the code: identity comes from the environment and `issue_refund` checks the policy.
 - The final answer uses `ProviderStrategy(Decision)`: Claude's native structured output (`output_config.format`) returns JSON that Pydantic checks against `Decision`. `ToolStrategy` isn't used, because it forces `tool_choice="any"`, which `claude-sonnet-5-5` rejects with a 400.
 - Every run logs `request_start` before the tool server starts, so a run that crashes still leaves a line with its request id.
+- The message is checked (stripped, 1–4000 characters) before any model, database or MCP call.
+- Known failures become `RunOutcome(error=code)` plus an `error` log line, and the tool calls made before the failure are still logged. Exceptions `classify_error` doesn't know are bugs: they log an `error` line with `code="unexpected"` and still propagate.
+- The agent runs with `recursion_limit = 2 × MAX_TOOL_CALLS + 2` (22). LangGraph counts steps, two per tool call, so the 11th tool call still runs before the stop; going over returns a `needs_info` `Decision` (clause 7.3) and logs `tool_limit`. Every refund in those calls still passes the policy and idempotency checks.
+- A final answer that doesn't fit `Decision` is sent back once with a request for only the `Decision` JSON (the tools are not run again), and the retry only gets the steps left in the same recursion limit; a second failure is `invalid_decision`. A `refusal` or `max_tokens` stop is `incomplete_response` and is not retried.

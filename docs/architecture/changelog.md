@@ -2,6 +2,10 @@
 
 Newest first. Only structural changes: parts added, removed or reconnected, and data shapes changed.
 
+## 2026-12-20 · Ticket 07: failure handling for the agent and command
+- **Added:** `src/refund_agent/errors.py` (`AgentError`, `USER_MESSAGES`, `classify_error`, `unwrap`, `validate_message`, `check_stop_reason`), called by `agent.py` and `cli.py`; `MAX_MESSAGE_CHARS` in config.py; `--debug` flag
+- **Changed:** `run_request` takes `server_config: dict | None`, checks the message and the database first, streams the agent with `recursion_limit` 22, retries one invalid `Decision`, and returns `RunOutcome(error=code)` for known failures; `main` returns an exit code (0, 1, 2); new log events `error` and `tool_limit`; overview.md (Errors part and edges, 4 rules), data-flow.md (new journey "When a run fails"), data-model.md (`ErrorCode`, 3 new contracts, `run_request` and `main` edges)
+
 ## 2026-12-19 · Ticket 06: agent, prompt, `Decision`, logging, `refund-agent` command
 - **Added:** `cli.py` (new entry point `refund-agent`, via `[project.scripts]` in pyproject.toml), `agent.py` (`run_request`, `records_from`), `prompt.py` + `prompts/system_v1.md`, `models.py` (`Decision`, `ItemDecision`, `ToolCallRecord`, `RunOutcome`), `logs.py` (`log_event` → `logs/refund-agent.jsonl`), `config.py`; a new external service, the Claude API, reached through LangChain `create_agent` with `ProviderStrategy(Decision)`
 - **Changed:** overview.md (third diagram "Agent run", 6 new parts, 3 rules), data-flow.md (new journey "A customer message end to end"), data-model.md (`Decision`, `ToolCallRecord`, `RunOutcome`, the log line, 6 function contracts)

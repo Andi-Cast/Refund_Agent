@@ -143,3 +143,26 @@ sequenceDiagram
   A-->>C: RunOutcome(request_id, decision, tool_calls)
   C-->>U: request id, tool lines, decision table, refunds: R-0003, customer message
 ```
+
+## When a run fails (`refund-agent` with Postgres stopped)
+
+```mermaid
+sequenceDiagram
+  actor U as terminal
+  participant C as cli.py
+  participant A as agent.py
+  participant E as errors.py
+  participant D as Postgres
+  U->>C: refund-agent "Return order 1042" --email maya@example.com
+  C->>A: run_request(…)
+  A->>A: log request_start
+  A->>E: validate_message("Return order 1042") → ok
+  A->>D: connect(db_url)
+  D-->>A: DatabaseUnavailable
+  A->>E: classify_error(exc) → "database_unavailable"
+  A->>A: log tool_call for any calls so far, log error (code, detail)
+  A-->>C: RunOutcome(decision=None, error="database_unavailable")
+  C->>E: USER_MESSAGES["database_unavailable"]
+  C-->>U: Error: can't reach Postgres. Run: docker compose up -d (exit 1)
+```
+The same path handles a Claude API error, the tool server stopping, an invalid `Decision` after one retry, and a `refusal` or `max_tokens` stop: only the code and the message change. A blank or too-long message stops at `validate_message` and exits with 2. Going over the tool call limit is not an error: it returns a `needs_info` `Decision` and exits with 0.

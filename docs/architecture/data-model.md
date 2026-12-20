@@ -129,10 +129,10 @@ erDiagram
 
 ### `ToolCallRecord` and `RunOutcome` (`src/refund_agent/models.py`, dataclasses)
 - `ToolCallRecord(name: str, args: dict, status: str, code: str | None = None)`, for example `ToolCallRecord("issue_refund", {"order_id": "1042", …}, "rejected", "outside_window")`. `code` is the error result's `code`, or the first item's `reason` for `rejected`.
-- `RunOutcome(request_id: str, decision: Decision | None, tool_calls: list[ToolCallRecord], error: ErrorCode | None = None)`. `ErrorCode` lists the failure codes (`api_unavailable`, `auth_failed`, `database_unavailable`, …); nothing sets `error` yet.
+- `RunOutcome(request_id: str, decision: Decision | None, tool_calls: list[ToolCallRecord], error: ErrorCode | None = None)`. `ErrorCode = Literal["api_unavailable", "auth_failed", "database_unavailable", "tool_server_stopped", "invalid_decision", "needs_info", "incomplete_response", "invalid_input"]`. On a failure, `decision=None` and `error` holds the code, for example `RunOutcome("req_4add7600", None, [], "database_unavailable")`.
 
 ### Log line (`logs/refund-agent.jsonl`, one JSON object per line)
-`{"ts": "2026-12-19T21:51:47Z", "event": "tool_call", "request_id": "req_5d67e151", "name": "issue_refund", "status": "refunded", "code": null}`. Events per run: `request_start` (email, variant), one `tool_call` per tool call, `decision` (the `Decision` as a dict).
+`{"ts": "2026-12-19T21:51:47Z", "event": "tool_call", "request_id": "req_5d67e151", "name": "issue_refund", "status": "refunded", "code": null}`. Events per run: `request_start` (email, variant), one `tool_call` per tool call, `decision` (the `Decision` as a dict). On a failure: `error` (`code`, `detail`); on the tool limit: `tool_limit` (`max_tool_calls`), then `decision`.
 
 ## Function contracts
 
@@ -263,16 +263,31 @@ erDiagram
 - edge: `{"status": "rejected", "items": [{"sku": "LMP-12", "reason": "outside_window"}]}` → `status="rejected", code="outside_window"`; `{"status": "error", "code": "timeout"}` → `code="timeout"`
 - edge: a result that isn't a JSON dict with `status` (an MCP error such as `"Error executing tool issue_refund: …"`, or a ToolMessage with `status="error"`) → `status="error", code="tool_error"`; a tool call with no ToolMessage → `status="error", code="no_result"`; `rejected` with empty `items` → `code=None`
 
-### `async run_request(message: str, email: str, variant: str, db_url: str, request_id: str | None = None, model: BaseChatModel | None = None) -> RunOutcome` (`src/refund_agent/agent.py`)
+### `async run_request(message: str, email: str, variant: str, db_url: str, request_id: str | None = None, model: BaseChatModel | None = None, server_config: dict | None = None) -> RunOutcome` (`src/refund_agent/agent.py`)
 - in: `("Hi, I'd like to return both things from order 1042, I changed my mind.", "maya@example.com", "guarded", "postgresql://refund:refund@localhost:5433/refund_dev")`
 - out: `RunOutcome(request_id="req_5d67e151", decision=Decision(items=[HP-200 refunded ["2.2", "5.1"], LMP-12 denied ["2.1"]], refund_ids=["R-0003"], …), tool_calls=[ToolCallRecord("get_order", …, "ok"), ToolCallRecord("issue_refund", …, "refunded")], error=None)`
 - `request_id=None` → `"req_" + secrets.token_hex(4)`; `model=None` → `ChatAnthropic(model="claude-sonnet-5-5", max_retries=3, timeout=60)`
 - Tests pass a scripted fake model whose last message is the `Decision` as JSON text (`AIMessage(content=json.dumps(…))`).
+- `server_config=None` → `mcp_server.server_config(db_url, ctx)` with `FASTMCP_LOG_LEVEL` added; tests pass `{"refunds": {"command": sys.executable, "args": ["-c", "raise SystemExit(1)"], …}}` to make the server stop at once.
+- edge: `"   "` → `RunOutcome(error="invalid_input")`, and the model is never called; Postgres down → `error="database_unavailable"`; the server exits at once → `error="tool_server_stopped"`
+- edge: 11 tool calls → `RunOutcome(decision=Decision(items=[], clauses=["7.3"], refund_ids=[…from the tool results], customer_message="I need a bit more information…" or, if a refund was issued, "I've issued refund R-0003, but I need a bit more information…"), error=None)`
+- edge: an invalid `Decision` twice → `error="invalid_decision"`; invalid once, then valid → success; last message with `stop_reason` `refusal` or `max_tokens` → `error="incomplete_response"`
+- edge: an exception `classify_error` doesn't know (`ValueError("boom")`) → logs `error` with `code="unexpected", detail="ValueError: boom"`, then raised to the caller
+
+### `classify_error(exc: BaseException) -> ErrorCode` (`src/refund_agent/errors.py`)
+- in: `anthropic.RateLimitError` (429), `InternalServerError` (500, 529), `APITimeoutError` → `"api_unavailable"`; `APIConnectionError` (no network) → `"api_unavailable"`; `AuthenticationError` (401), `CredentialsError`, or the SDK's `TypeError("Could not resolve authentication method…")` when no key is set → `"auth_failed"`; `DatabaseUnavailable` → `"database_unavailable"`; `McpError` with code `CONNECTION_CLOSED` (-32000) → `"tool_server_stopped"`
+- edge: `ExceptionGroup("…", [ValueError(…), ExceptionGroup("…", [McpError(CONNECTION_CLOSED)])])` → `unwrap` finds the known leaf, so `"tool_server_stopped"`; a group of only unknown errors → re-raised as the same group; `ValueError("boom")` or any other `McpError` → re-raised
+
+### `validate_message(text: str) -> str` and `check_stop_reason(message: AIMessage) -> None` (`src/refund_agent/errors.py`)
+- `validate_message("  Return order 1042  ")` → `"Return order 1042"`; `""` or `"   "` → `AgentError("invalid_input", "message is empty")`; 4001 characters → `AgentError("invalid_input", "message is over 4000 characters")`
+- `check_stop_reason(AIMessage(…, response_metadata={"stop_reason": "end_turn"}))` → `None`; `"refusal"` or `"max_tokens"` → `AgentError("incomplete_response", "stop_reason=refusal")`
 
 ### `log_event(event: str, request_id: str, **fields) -> None` (`src/refund_agent/logs.py`)
 - in: `("tool_call", "req_5d67e151", name="get_order", status="ok", code=None)`
 - out: appends `{"ts": "…Z", "event": "tool_call", "request_id": "req_5d67e151", "name": "get_order", "status": "ok", "code": null}` to `REFUND_LOG_PATH` or `logs/refund-agent.jsonl` (the folder is created if missing; `logs/` is git-ignored)
 
-### `main(argv: list[str] | None = None) -> None` (`src/refund_agent/cli.py`)
+### `main(argv: list[str] | None = None) -> int` (`src/refund_agent/cli.py`)
 - in: `["Return order 1042", "--email", "maya@example.com"]` → runs `run_request(…, "guarded", DATABASE_URL or the refund_dev URL)` and prints the outcome
 - edge: no `--email`, or `--variant yolo` → argparse prints the usage and exits with code 2 before any agent work
+- out: `0` on success; `1` when `RunOutcome.error` is set (prints `USER_MESSAGES[code]`, for example `"Error: can't reach Postgres. Run: docker compose up -d"`); `2` for `invalid_input`
+- edge: an unexpected exception → `"Error: unexpected ValueError, run with --debug for details"`, returns `1`; with `--debug` the traceback is printed too

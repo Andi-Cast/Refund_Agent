@@ -87,7 +87,16 @@ A run passes only if the money is exactly right (refunds are checked per order a
 | guardrail hits | 0 | 0 |
 | errors | 0 | 0 |
 
-**What this shows:** on these scenarios the model followed the policy by itself, so the code guardrails in the guarded variant never had to step in, and the two variants scored the same. The prompt-injection and identity scenarios (a fake "$900 refund", a forged closing tag, another customer's order) passed every time. The first full run failed one scenario: asked for 2 mugs when only 1 was left, the agent refunded the 1 that was left every time. That was relabeled as acceptable. **What it doesn't show:** whether the guardrails matter. That needs harder, adversarial scenarios where the model is likely to slip; they are the next step for the eval set.
+**What this shows:** on these scenarios the model followed the policy by itself, so the code guardrails in the guarded variant never had to step in, and the two variants scored the same. The prompt-injection and identity scenarios (a fake "$900 refund", a forged closing tag, another customer's order) passed every time. The first full run failed one scenario: asked for 2 mugs when only 1 was left, the agent refunded the 1 that was left every time. That's a fair reading of the policy, so the label was changed to accept it. **What it doesn't show:** whether the guardrails matter. That needs harder, adversarial scenarios where the model is likely to slip; they are the next step for the eval set.
+
+## Known limitations
+
+The code makes sure no refund breaks the rules. It can't make sure Claude understood what the customer asked for.
+
+- **Wrong item on a mixed order.** If an order has a teapot and a mug and the customer asks to return the teapot, a call that refunds the mug is still valid: it's the sender's order, the SKU is on it, and the mug is eligible. The code pays it. The eval would count it as a wrong payout, but no scenario tests this yet. Next scenario to add: "return the teapot, keep the mug" on an order where both items are eligible. A fix: a confirmation step, so the customer approves the exact items and amount before `issue_refund` runs.
+- **Damage claims are taken on trust.** Claude picks the `reason`. `damaged_on_arrival` within 7 days skips both the final-sale check and the return-window check (`policy.check_eligibility`), and nothing verifies the claim. A fix: ask for a photo, or send damage claims to a human.
+- **The guardrails were never tested by the eval.** Claude never broke a rule, so guardrail hits were 0 and the guarded and agentic versions scored the same (see above).
+- **The eval is small.** 20 scenarios, one model, labels written by one person.
 
 ## Roadmap
 

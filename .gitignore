@@ -5,3 +5,6 @@ __pycache__/
 .ruff_cache/
 logs/
 evals/runs/
+
+# LinkedIn carousels (local only)
+docs/linkedin/
